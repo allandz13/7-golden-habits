@@ -15,6 +15,12 @@ import {
 import { NewHabitInput, useApp } from '../context/AppContext';
 import { Habit, HabitType } from '../types';
 
+interface EditableSubHabit {
+  key: string;
+  originalName: string | null;
+  value: string;
+}
+
 const TYPE_LABELS: Record<HabitType, string> = {
   boolean: 'Tick (Boolean)',
   numeric: 'Numeric (Target + Floor)',
@@ -47,7 +53,10 @@ export const HabitManagerView: React.FC = () => {
   const [target, setTarget] = useState<string>('100');
   const [floor, setFloor] = useState<string>('');
   const [unit, setUnit] = useState<string>('');
-  const [subHabits, setSubHabits] = useState<string[]>(['Step 1', 'Step 2']);
+  const [subHabitRows, setSubHabitRows] = useState<EditableSubHabit[]>([
+    { key: 'init_1', originalName: null, value: 'Step 1' },
+    { key: 'init_2', originalName: null, value: 'Step 2' },
+  ]);
   const [newSubItem, setNewSubItem] = useState('');
   const [dynamicBonus, setDynamicBonus] = useState<boolean>(true);
   const [placeholder, setPlaceholder] = useState<string>('');
@@ -60,7 +69,10 @@ export const HabitManagerView: React.FC = () => {
     setTarget('100');
     setFloor('');
     setUnit('');
-    setSubHabits(['Item 1', 'Item 2']);
+    setSubHabitRows([
+      { key: `new_1_${Date.now()}`, originalName: null, value: 'Item 1' },
+      { key: `new_2_${Date.now()}`, originalName: null, value: 'Item 2' },
+    ]);
     setNewSubItem('');
     setDynamicBonus(true);
     setPlaceholder('');
@@ -75,7 +87,15 @@ export const HabitManagerView: React.FC = () => {
     setTarget(h.target !== null ? String(h.target) : '');
     setFloor(h.floor !== null ? String(h.floor) : '');
     setUnit(h.unit || '');
-    setSubHabits(h.subHabits.length > 0 ? [...h.subHabits] : []);
+    setSubHabitRows(
+      h.subHabits.length > 0
+        ? h.subHabits.map((name, idx) => ({
+            key: `orig_${idx}_${name}`,
+            originalName: name,
+            value: name,
+          }))
+        : []
+    );
     setNewSubItem('');
     setDynamicBonus(h.dynamicBonus);
     setPlaceholder(h.placeholder || '');
@@ -86,8 +106,15 @@ export const HabitManagerView: React.FC = () => {
   const handleAddSubItem = () => {
     const trimmed = newSubItem.trim();
     if (!trimmed) return;
-    if (subHabits.includes(trimmed)) return;
-    setSubHabits((prev) => [...prev, trimmed]);
+    if (subHabitRows.some((r) => r.value.trim() === trimmed)) return;
+    setSubHabitRows((prev) => [
+      ...prev,
+      {
+        key: `new_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        originalName: null,
+        value: trimmed,
+      },
+    ]);
     setNewSubItem('');
   };
 
@@ -124,26 +151,55 @@ export const HabitManagerView: React.FC = () => {
       }
     }
 
+    let cleanedSubHabits: string[] = [];
+    const subHabitRenames: Record<string, string> = {};
+
     if (type === 'chain') {
-      const cleaned = subHabits.map((s) => s.trim()).filter(Boolean);
-      if (cleaned.length === 0) {
+      const rowsToSave = [...subHabitRows];
+      const pendingNew = newSubItem.trim();
+      if (pendingNew && !rowsToSave.some((r) => r.value.trim() === pendingNew)) {
+        rowsToSave.push({ key: 'pending_add', originalName: null, value: pendingNew });
+      }
+
+      const seen = new Set<string>();
+      for (const row of rowsToSave) {
+        const val = row.value.trim();
+        if (!val) continue;
+        if (row.originalName !== null && val !== row.originalName) {
+          subHabitRenames[row.originalName] = val;
+        }
+        if (!seen.has(val)) {
+          seen.add(val);
+          cleanedSubHabits.push(val);
+        }
+      }
+
+      if (cleanedSubHabits.length === 0) {
         setFormError('Please add at least one sub-habit for a Checklist Chain.');
         return;
       }
     }
 
+    const trimmedPlaceholder = type === 'note_tick' ? placeholder.trim() : '';
+
     if (editingHabit) {
-      updateHabit({
+      const updatedHabit: Habit = {
         ...editingHabit,
         title: title.trim(),
         type,
         target: parsedTarget,
         floor: parsedFloor,
         unit: type === 'numeric' ? unit.trim() : '',
-        subHabits: type === 'chain' ? subHabits.map((s) => s.trim()).filter(Boolean) : [],
+        subHabits: type === 'chain' ? cleanedSubHabits : [],
         dynamicBonus: type === 'note_tick' ? dynamicBonus : false,
-        placeholder: type === 'note_tick' ? placeholder.trim() || undefined : undefined,
-      });
+        archivedAt: editingHabit.archivedAt ?? null,
+      };
+      if (trimmedPlaceholder) {
+        updatedHabit.placeholder = trimmedPlaceholder;
+      } else {
+        delete updatedHabit.placeholder;
+      }
+      updateHabit(updatedHabit, { subHabitRenames });
     } else {
       const input: NewHabitInput = {
         title: title.trim(),
@@ -151,9 +207,9 @@ export const HabitManagerView: React.FC = () => {
         target: parsedTarget,
         floor: parsedFloor,
         unit: type === 'numeric' ? unit.trim() : '',
-        subHabits: type === 'chain' ? subHabits.map((s) => s.trim()).filter(Boolean) : [],
+        subHabits: type === 'chain' ? cleanedSubHabits : [],
         dynamicBonus: type === 'note_tick' ? dynamicBonus : false,
-        placeholder: type === 'note_tick' ? placeholder.trim() || undefined : undefined,
+        ...(trimmedPlaceholder ? { placeholder: trimmedPlaceholder } : {}),
       };
       addHabit(input);
     }
@@ -531,14 +587,16 @@ export const HabitManagerView: React.FC = () => {
                     Sub-Habits Checklist (≥50% = 0.5 pts, 100% = 1.0 pt)
                   </label>
                   <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
-                    {subHabits.map((sub, i) => (
-                      <div key={i} className="flex items-center gap-2">
+                    {subHabitRows.map((row) => (
+                      <div key={row.key} className="flex items-center gap-2">
                         <input
                           type="text"
-                          value={sub}
+                          value={row.value}
                           onChange={(e) =>
-                            setSubHabits((prev) =>
-                              prev.map((s, idx) => (idx === i ? e.target.value : s))
+                            setSubHabitRows((prev) =>
+                              prev.map((r) =>
+                                r.key === row.key ? { ...r, value: e.target.value } : r
+                              )
                             )
                           }
                           className="flex-1 px-3 py-1.5 rounded-xl bg-[#0B0E14] border border-white/10 text-xs sm:text-sm text-white"
@@ -546,9 +604,10 @@ export const HabitManagerView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() =>
-                            setSubHabits((prev) => prev.filter((_, idx) => idx !== i))
+                            setSubHabitRows((prev) => prev.filter((r) => r.key !== row.key))
                           }
                           className="p-1.5 text-slate-500 hover:text-rose-400 cursor-pointer"
+                          aria-label={`Remove ${row.value}`}
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>

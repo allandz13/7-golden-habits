@@ -4,8 +4,10 @@ import {
   evaluateHabitEntry,
   getRankForMmr,
   getRestDayUsedInWeek,
+  migrateLogsForHabitUpdate,
   recalculateMmrHistory,
 } from './mmr';
+import { sanitizeForFirestore } from '../services/storage';
 import { createEmptyEntry, createSeedHabits } from '../data/seed';
 import { DailyLog, Habit, WeeklyCheckIn } from '../types';
 
@@ -275,5 +277,124 @@ describe('MMR Calculation & Rank System', () => {
     expect(auto.avgSteps).toBe(15000);
     expect(auto.scCount).toBe(1);
     expect(auto.rddCount).toBe(1);
+  });
+
+  it('migrates sub-habit renames across all historical logs without splitting the habit', () => {
+    const habits = createSeedHabits();
+    const supp = habits.find((h) => h.id === 'supplements')!;
+    const updatedSupp: Habit = {
+      ...supp,
+      title: 'Daily Stack',
+      subHabits: ['Creatine 5g', 'Fish Oil', 'Vitamin D3', 'Magnesium', 'Multivitamin'],
+    };
+    const nextHabits = habits.map((h) => (h.id === 'supplements' ? updatedSupp : h));
+
+    const logs: Record<string, DailyLog> = {
+      '2026-12-08': {
+        date: '2026-12-08',
+        isRestDay: false,
+        mmrDelta: 0,
+        mmrAfter: 1000,
+        entries: {
+          supplements: {
+            ...createEmptyEntry(),
+            subCompleted: ['Creatine', 'Omega-3', 'Vitamin D3', 'Magnesium', 'Multivitamin'],
+            completed: true,
+            floorMet: true,
+          },
+        },
+      },
+      '2026-12-09': {
+        date: '2026-12-09',
+        isRestDay: false,
+        mmrDelta: 0,
+        mmrAfter: 1000,
+        entries: {
+          supplements: {
+            ...createEmptyEntry(),
+            subCompleted: ['Creatine', 'Omega-3'],
+            completed: false,
+            floorMet: false,
+          },
+        },
+      },
+    };
+
+    const migrated = migrateLogsForHabitUpdate({
+      updatedHabit: updatedSupp,
+      logs,
+      subHabitRenames: {
+        Creatine: 'Creatine 5g',
+        'Omega-3': 'Fish Oil',
+      },
+    });
+
+    expect(migrated.changedDates).toEqual(['2026-12-08', '2026-12-09']);
+    expect(migrated.logs['2026-12-08'].entries.supplements.subCompleted).toEqual([
+      'Creatine 5g',
+      'Fish Oil',
+      'Vitamin D3',
+      'Magnesium',
+      'Multivitamin',
+    ]);
+    expect(migrated.logs['2026-12-08'].entries.supplements.completed).toBe(true);
+    expect(migrated.logs['2026-12-09'].entries.supplements.subCompleted).toEqual([
+      'Creatine 5g',
+      'Fish Oil',
+    ]);
+    expect(evaluateHabitEntry(updatedSupp, migrated.logs['2026-12-08'].entries.supplements).points).toBe(1);
+    expect(nextHabits.filter((h) => h.id === 'supplements')).toHaveLength(1);
+  });
+
+  it('re-evaluates historical numeric logs when target/floor is edited and strips undefined for Firestore', () => {
+    const habits = createSeedHabits();
+    const steps = habits.find((h) => h.id === 'steps')!;
+    const updatedSteps: Habit = {
+      ...steps,
+      title: 'Daily Walk',
+      target: 10000,
+      floor: 5000,
+    };
+    const nextHabits = habits.map((h) => (h.id === 'steps' ? updatedSteps : h));
+
+    const logs: Record<string, DailyLog> = {
+      '2026-12-09': {
+        date: '2026-12-09',
+        isRestDay: false,
+        mmrDelta: 0,
+        mmrAfter: 1000,
+        entries: {
+          steps: {
+            ...createEmptyEntry(),
+            value: 10500,
+            completed: false,
+            floorMet: true,
+          },
+        },
+      },
+    };
+
+    const migrated = migrateLogsForHabitUpdate({
+      updatedHabit: updatedSteps,
+      logs,
+    });
+    expect(migrated.changedDates).toEqual(['2026-12-09']);
+    expect(migrated.logs['2026-12-09'].entries.steps.completed).toBe(true);
+
+    const recalc = recalculateMmrHistory({
+      habits: nextHabits,
+      logs: migrated.logs,
+      weeklyCheckIns: {},
+      todayStr: '2026-12-10',
+    });
+    expect(recalc.logs['2026-12-09'].entries.steps.completed).toBe(true);
+
+    const sanitized = sanitizeForFirestore({
+      ...updatedSteps,
+      placeholder: undefined,
+      nested: { keepNull: null, dropMe: undefined },
+    });
+    expect('placeholder' in sanitized).toBe(false);
+    expect(sanitized.nested).toEqual({ keepNull: null });
   });
 });

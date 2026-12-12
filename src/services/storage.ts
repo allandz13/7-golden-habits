@@ -1,15 +1,16 @@
 import { User } from 'firebase/auth';
 import {
   collection,
-  deleteDoc,
+  deleteField,
   doc,
   getDocs,
+  getDocsFromServer,
   onSnapshot,
   setDoc,
   writeBatch,
 } from 'firebase/firestore';
 import { getFirebaseInstances } from '../lib/firebase';
-import { DailyLog, Habit, UserProfile, WeeklyCheckIn } from '../types';
+import { DailyLog, Habit, HabitLogEntry, UserProfile, WeeklyCheckIn } from '../types';
 import { createInitialProfile, createSeedHabits } from '../data/seed';
 
 const LS_KEYS = {
@@ -25,6 +26,28 @@ export interface AppStoreSnapshot {
   logs: Record<string, DailyLog>;
   weeklyCheckIns: Record<string, WeeklyCheckIn>;
   profile: UserProfile;
+}
+
+/**
+ * Recursively strips `undefined` properties so Firestore setDoc/batch.set never fails
+ * with "Unsupported field value: undefined". Preserves `null`, primitives, and arrays.
+ */
+export function sanitizeForFirestore<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => sanitizeForFirestore(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = sanitizeForFirestore(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
 }
 
 export function loadLocalStore(): AppStoreSnapshot {
@@ -97,9 +120,12 @@ export async function ensureCloudSeededOrMigrated(
   if (!fb) return false;
   const { db } = fb;
 
-  const habitsSnap = await getDocs(collection(db, 'users', user.uid, 'habits'));
-  const logsSnap = await getDocs(collection(db, 'users', user.uid, 'logs'));
-  const weeklySnap = await getDocs(collection(db, 'users', user.uid, 'weeklyCheckIns'));
+  // Query server directly so a cold/offline local cache never falsely looks like an empty account
+  const [habitsSnap, logsSnap, weeklySnap] = await Promise.all([
+    getDocsFromServer(collection(db, 'users', user.uid, 'habits')),
+    getDocsFromServer(collection(db, 'users', user.uid, 'logs')),
+    getDocsFromServer(collection(db, 'users', user.uid, 'weeklyCheckIns')),
+  ]);
 
   if (habitsSnap.empty && logsSnap.empty && weeklySnap.empty) {
     // First-time cloud setup: migrate existing local workspace cleanly
@@ -133,7 +159,11 @@ export async function overwriteCloudStore(
     }
   });
   for (const h of snapshot.habits) {
-    ops.push({ type: 'set', ref: doc(db, 'users', user.uid, 'habits', h.id), data: h });
+    ops.push({
+      type: 'set',
+      ref: doc(db, 'users', user.uid, 'habits', h.id),
+      data: sanitizeForFirestore(h),
+    });
   }
 
   const nextLogIds = new Set(Object.keys(snapshot.logs));
@@ -143,7 +173,11 @@ export async function overwriteCloudStore(
     }
   });
   for (const [dateKey, log] of Object.entries(snapshot.logs)) {
-    ops.push({ type: 'set', ref: doc(db, 'users', user.uid, 'logs', dateKey), data: log });
+    ops.push({
+      type: 'set',
+      ref: doc(db, 'users', user.uid, 'logs', dateKey),
+      data: sanitizeForFirestore(log),
+    });
   }
 
   const nextWeekIds = new Set(Object.keys(snapshot.weeklyCheckIns));
@@ -156,14 +190,14 @@ export async function overwriteCloudStore(
     ops.push({
       type: 'set',
       ref: doc(db, 'users', user.uid, 'weeklyCheckIns', weekId),
-      data: checkIn,
+      data: sanitizeForFirestore(checkIn),
     });
   }
 
   ops.push({
     type: 'set',
     ref: doc(db, 'users', user.uid, 'meta', 'profile'),
-    data: snapshot.profile,
+    data: sanitizeForFirestore(snapshot.profile),
   });
 
   // Commit in chunks of 450 operations (Firestore batch limit is 500)
@@ -181,7 +215,67 @@ export async function overwriteCloudStore(
 export async function syncHabitToCloud(user: User, habit: Habit): Promise<void> {
   const fb = getFirebaseInstances();
   if (!fb) return;
-  await setDoc(doc(fb.db, 'users', user.uid, 'habits', habit.id), habit);
+  await setDoc(doc(fb.db, 'users', user.uid, 'habits', habit.id), sanitizeForFirestore(habit));
+}
+
+export async function syncHabitUpdateToCloud(params: {
+  user: User;
+  habit: Habit;
+  logs: Record<string, DailyLog>;
+  entryChangedDates: string[];
+  mmrChangedDates: string[];
+  profile: UserProfile;
+}): Promise<void> {
+  const fb = getFirebaseInstances();
+  if (!fb) return;
+
+  const entryChangedSet = new Set(params.entryChangedDates);
+  const allDates = Array.from(new Set([...params.entryChangedDates, ...params.mmrChangedDates]));
+
+  const ops: Array<{
+    ref: ReturnType<typeof doc>;
+    data: Record<string, unknown>;
+    merge?: boolean;
+  }> = [
+    {
+      ref: doc(fb.db, 'users', params.user.uid, 'habits', params.habit.id),
+      data: sanitizeForFirestore(params.habit) as unknown as Record<string, unknown>,
+    },
+    {
+      ref: doc(fb.db, 'users', params.user.uid, 'meta', 'profile'),
+      data: sanitizeForFirestore(params.profile) as unknown as Record<string, unknown>,
+      merge: true,
+    },
+  ];
+
+  for (const d of allDates) {
+    const log = params.logs[d];
+    if (!log) continue;
+    const payload: Record<string, unknown> = {
+      date: log.date,
+      mmrDelta: log.mmrDelta,
+      mmrAfter: log.mmrAfter,
+    };
+    if (entryChangedSet.has(d) && log.entries[params.habit.id]) {
+      payload.entries = {
+        [params.habit.id]: sanitizeForFirestore(log.entries[params.habit.id]),
+      };
+    }
+    ops.push({
+      ref: doc(fb.db, 'users', params.user.uid, 'logs', d),
+      data: payload,
+      merge: true,
+    });
+  }
+
+  for (let i = 0; i < ops.length; i += 450) {
+    const batch = writeBatch(fb.db);
+    for (const op of ops.slice(i, i + 450)) {
+      if (op.merge) batch.set(op.ref, op.data, { merge: true });
+      else batch.set(op.ref, op.data);
+    }
+    await batch.commit();
+  }
 }
 
 export async function syncHabitsOrderToCloud(user: User, habits: Habit[]): Promise<void> {
@@ -189,50 +283,193 @@ export async function syncHabitsOrderToCloud(user: User, habits: Habit[]): Promi
   if (!fb) return;
   const batch = writeBatch(fb.db);
   for (const h of habits) {
-    batch.set(doc(fb.db, 'users', user.uid, 'habits', h.id), h);
+    batch.set(doc(fb.db, 'users', user.uid, 'habits', h.id), sanitizeForFirestore(h));
   }
   await batch.commit();
 }
 
-export async function deleteHabitFromCloud(user: User, habitId: string): Promise<void> {
+export async function deleteHabitFromCloud(
+  user: User,
+  habitId: string,
+  affectedDates: string[] = [],
+  logs: Record<string, DailyLog> = {},
+  profile?: UserProfile
+): Promise<void> {
   const fb = getFirebaseInstances();
   if (!fb) return;
-  await deleteDoc(doc(fb.db, 'users', user.uid, 'habits', habitId));
+
+  const batch = writeBatch(fb.db);
+  batch.delete(doc(fb.db, 'users', user.uid, 'habits', habitId));
+
+  for (const d of affectedDates) {
+    const log = logs[d];
+    if (!log) continue;
+    batch.set(
+      doc(fb.db, 'users', user.uid, 'logs', d),
+      {
+        date: log.date,
+        mmrDelta: log.mmrDelta,
+        mmrAfter: log.mmrAfter,
+        entries: {
+          [habitId]: deleteField(),
+        },
+      },
+      { merge: true }
+    );
+  }
+
+  if (profile) {
+    batch.set(
+      doc(fb.db, 'users', user.uid, 'meta', 'profile'),
+      sanitizeForFirestore(profile),
+      { merge: true }
+    );
+  }
+  await batch.commit();
 }
 
-export async function syncLogsAndProfileToCloud(params: {
+export function buildSingleHabitEntryMergePayload(params: {
+  log: DailyLog;
+  habitId: string;
+  entry: HabitLogEntry;
+}): Record<string, unknown> {
+  return {
+    date: params.log.date,
+    mmrDelta: params.log.mmrDelta,
+    mmrAfter: params.log.mmrAfter,
+    entries: {
+      [params.habitId]: sanitizeForFirestore(params.entry),
+    },
+  };
+}
+
+/**
+ * Merges a single habit entry update (plus recalculated MMR metadata) into Firestore
+ * without overwriting sibling entries (`steps`, `protein`, `fasting`, etc.) logged from other devices.
+ */
+export async function syncSingleHabitEntryToCloud(params: {
+  user: User;
+  dateStr: string;
+  habitId: string;
+  entry: HabitLogEntry;
+  logs: Record<string, DailyLog>;
+  affectedDates: string[];
+  profile: UserProfile;
+}): Promise<void> {
+  const fb = getFirebaseInstances();
+  if (!fb) return;
+
+  const ops: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
+  const targetLog = params.logs[params.dateStr];
+
+  if (targetLog) {
+    ops.push({
+      ref: doc(fb.db, 'users', params.user.uid, 'logs', params.dateStr),
+      data: buildSingleHabitEntryMergePayload({
+        log: targetLog,
+        habitId: params.habitId,
+        entry: params.entry,
+      }),
+    });
+  }
+
+  for (const d of params.affectedDates) {
+    if (d === params.dateStr) continue;
+    const log = params.logs[d];
+    if (!log) continue;
+    ops.push({
+      ref: doc(fb.db, 'users', params.user.uid, 'logs', d),
+      data: {
+        date: log.date,
+        mmrDelta: log.mmrDelta,
+        mmrAfter: log.mmrAfter,
+      },
+    });
+  }
+
+  ops.push({
+    ref: doc(fb.db, 'users', params.user.uid, 'meta', 'profile'),
+    data: sanitizeForFirestore(params.profile) as unknown as Record<string, unknown>,
+  });
+
+  for (let i = 0; i < ops.length; i += 450) {
+    const batch = writeBatch(fb.db);
+    for (const op of ops.slice(i, i + 450)) {
+      batch.set(op.ref, op.data, { merge: true });
+    }
+    await batch.commit();
+  }
+}
+
+/**
+ * Merges ONLY daily metadata (`mmrDelta`, `mmrAfter`, and `isRestDay` when toggled) and profile
+ * into Firestore, preserving all habit entries across devices.
+ */
+export async function syncLogMetadataAndProfileToCloud(params: {
   user: User;
   logs: Record<string, DailyLog>;
   changedDates?: string[];
+  restDayDate?: string;
   profile: UserProfile;
 }): Promise<void> {
   const fb = getFirebaseInstances();
   if (!fb) return;
 
   const datesToWrite = params.changedDates ?? Object.keys(params.logs);
-  const ops: Array<{ ref: ReturnType<typeof doc>; data: unknown }> = [];
+  const ops: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
 
   for (const d of datesToWrite) {
     const log = params.logs[d];
     if (log) {
+      const payload: Record<string, unknown> = {
+        date: log.date,
+        mmrDelta: log.mmrDelta,
+        mmrAfter: log.mmrAfter,
+      };
+      if (params.restDayDate === d) {
+        payload.isRestDay = log.isRestDay;
+      }
       ops.push({
         ref: doc(fb.db, 'users', params.user.uid, 'logs', d),
-        data: log,
+        data: payload,
       });
     }
   }
   ops.push({
     ref: doc(fb.db, 'users', params.user.uid, 'meta', 'profile'),
-    data: params.profile,
+    data: sanitizeForFirestore(params.profile) as unknown as Record<string, unknown>,
   });
 
   for (let i = 0; i < ops.length; i += 450) {
     const batch = writeBatch(fb.db);
     for (const op of ops.slice(i, i + 450)) {
-      batch.set(op.ref, op.data);
+      batch.set(op.ref, op.data, { merge: true });
     }
     await batch.commit();
   }
+}
+
+/**
+ * Merges only the edited note entries for tomorrow's pre-planned missions.
+ */
+export async function syncTomorrowNotesToCloud(params: {
+  user: User;
+  tomorrowDate: string;
+  updatedEntries: Record<string, HabitLogEntry>;
+  log: DailyLog;
+}): Promise<void> {
+  const fb = getFirebaseInstances();
+  if (!fb) return;
+  await setDoc(
+    doc(fb.db, 'users', params.user.uid, 'logs', params.tomorrowDate),
+    {
+      date: params.log.date,
+      mmrDelta: params.log.mmrDelta,
+      mmrAfter: params.log.mmrAfter,
+      entries: sanitizeForFirestore(params.updatedEntries),
+    },
+    { merge: true }
+  );
 }
 
 export async function syncWeeklyCheckInToCloud(
@@ -241,7 +478,10 @@ export async function syncWeeklyCheckInToCloud(
 ): Promise<void> {
   const fb = getFirebaseInstances();
   if (!fb) return;
-  await setDoc(doc(fb.db, 'users', user.uid, 'weeklyCheckIns', checkIn.weekId), checkIn);
+  await setDoc(
+    doc(fb.db, 'users', user.uid, 'weeklyCheckIns', checkIn.weekId),
+    sanitizeForFirestore(checkIn)
+  );
 }
 
 export function subscribeCloudStore(params: {

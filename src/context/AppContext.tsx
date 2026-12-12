@@ -18,6 +18,7 @@ import {
   computeWeeklyAutoSummary,
   evaluateHabitEntry,
   getRestDayUsedInWeek,
+  migrateLogsForHabitUpdate,
   recalculateMmrHistory,
 } from '../utils/mmr';
 import {
@@ -44,7 +45,10 @@ import {
   subscribeCloudStore,
   syncHabitToCloud,
   syncHabitsOrderToCloud,
-  syncLogsAndProfileToCloud,
+  syncHabitUpdateToCloud,
+  syncLogMetadataAndProfileToCloud,
+  syncSingleHabitEntryToCloud,
+  syncTomorrowNotesToCloud,
   syncWeeklyCheckInToCloud,
 } from '../services/storage';
 
@@ -100,7 +104,7 @@ interface AppContextValue {
   saveWeeklyCheckIn: (checkIn: WeeklyCheckIn, updateTemplates?: boolean) => void;
   // Habit CRUD actions
   addHabit: (input: NewHabitInput) => Habit;
-  updateHabit: (habit: Habit) => void;
+  updateHabit: (habit: Habit, options?: { subHabitRenames?: Record<string, string> }) => void;
   reorderHabits: (orderedActiveIds: string[]) => void;
   archiveHabit: (habitId: string) => void;
   restoreHabit: (habitId: string) => void;
@@ -260,22 +264,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         // Offline or rule issue — Firestore persistence handles pending writes cleanly
       }
 
-      let latestHabits = stateRef.current.habits;
-      let latestLogs = stateRef.current.logs;
-      let latestWeekly = stateRef.current.weeklyCheckIns;
-      let latestProfile = stateRef.current.profile;
+      let sawAnyCloudHabits = false;
 
-      const recomputeFromCloud = (meta: { fromCache: boolean; hasPendingWrites: boolean }) => {
+      const applyCloudRecalc = (meta: { fromCache: boolean; hasPendingWrites: boolean }) => {
         const recalc = recalculateMmrHistory({
-          habits: latestHabits,
-          logs: latestLogs,
-          weeklyCheckIns: latestWeekly,
-          existingProfile: latestProfile,
+          habits: stateRef.current.habits,
+          logs: stateRef.current.logs,
+          weeklyCheckIns: stateRef.current.weeklyCheckIns,
+          existingProfile: stateRef.current.profile,
           todayStr: stateRef.current.todayStr,
         });
-        setHabits(latestHabits);
+        stateRef.current.logs = recalc.logs;
+        stateRef.current.profile = recalc.profile;
         setLogs(recalc.logs);
-        setWeeklyCheckIns(latestWeekly);
         setProfile(recalc.profile);
         setBreakdowns(recalc.breakdowns);
         setCloudMeta({
@@ -288,24 +289,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       unsubCloud = subscribeCloudStore({
         user,
         onHabits: (nextHabits, meta) => {
-          if (nextHabits.length > 0) {
-            latestHabits = nextHabits;
+          if (nextHabits.length > 0 || sawAnyCloudHabits) {
+            if (nextHabits.length > 0) sawAnyCloudHabits = true;
+            stateRef.current.habits = nextHabits;
+            setHabits(nextHabits);
           }
-          recomputeFromCloud(meta);
+          applyCloudRecalc(meta);
         },
         onLogs: (nextLogs, meta) => {
-          latestLogs = nextLogs;
-          recomputeFromCloud(meta);
+          stateRef.current.logs = nextLogs;
+          applyCloudRecalc(meta);
         },
         onWeeklyCheckIns: (nextWeekly, meta) => {
-          latestWeekly = nextWeekly;
-          recomputeFromCloud(meta);
+          stateRef.current.weeklyCheckIns = nextWeekly;
+          setWeeklyCheckIns(nextWeekly);
+          applyCloudRecalc(meta);
         },
         onProfile: (nextProfile, meta) => {
           if (nextProfile) {
-            latestProfile = nextProfile;
+            stateRef.current.profile = {
+              ...stateRef.current.profile,
+              weeklyTaskTemplates:
+                nextProfile.weeklyTaskTemplates ?? stateRef.current.profile.weeklyTaskTemplates,
+              waistUnit: nextProfile.waistUnit ?? stateRef.current.profile.waistUnit,
+            };
           }
-          recomputeFromCloud(meta);
+          applyCloudRecalc(meta);
         },
         onError: () => {
           setCloudMeta((prev) => ({ ...prev, hasError: true }));
@@ -333,7 +342,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       nextHabitsInput: Habit[] = stateRef.current.habits,
       nextWeeklyInput: Record<string, WeeklyCheckIn> = stateRef.current.weeklyCheckIns,
       nextProfileBase: UserProfile = stateRef.current.profile,
-      changedDates?: string[]
+      changedDates?: string[],
+      skipCloudSync = false
     ) => {
       const recalc = recalculateMmrHistory({
         habits: nextHabitsInput,
@@ -343,19 +353,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         todayStr: stateRef.current.todayStr,
       });
 
+      stateRef.current.habits = nextHabitsInput;
+      stateRef.current.logs = recalc.logs;
+      stateRef.current.weeklyCheckIns = nextWeeklyInput;
+      stateRef.current.profile = recalc.profile;
+
       setHabits(nextHabitsInput);
       setLogs(recalc.logs);
       setWeeklyCheckIns(nextWeeklyInput);
       setProfile(recalc.profile);
       setBreakdowns(recalc.breakdowns);
 
-      if (authUser) {
-        syncLogsAndProfileToCloud({
+      if (authUser && !skipCloudSync) {
+        syncLogMetadataAndProfileToCloud({
           user: authUser,
           logs: recalc.logs,
           changedDates,
           profile: recalc.profile,
-        }).catch(() => {});
+        }).catch((err) => {
+          console.error('Failed to sync log metadata/profile to cloud:', err);
+          setCloudMeta((prev) => ({ ...prev, hasError: true }));
+        });
       }
       return recalc;
     },
@@ -402,15 +420,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       // When a past date is updated, downstream dates also get updated mmrAfter
       const affectedDates = Object.keys(nextLogs).filter((d) => d >= dateStr);
-      applyLogsMutation(
+      const recalc = applyLogsMutation(
         nextLogs,
         stateRef.current.habits,
         stateRef.current.weeklyCheckIns,
         stateRef.current.profile,
-        affectedDates.length > 0 ? affectedDates : [dateStr]
+        affectedDates.length > 0 ? affectedDates : [dateStr],
+        true
       );
+
+      if (authUser) {
+        syncSingleHabitEntryToCloud({
+          user: authUser,
+          dateStr,
+          habitId,
+          entry: finalEntry,
+          logs: recalc.logs,
+          affectedDates: affectedDates.length > 0 ? affectedDates : [dateStr],
+          profile: recalc.profile,
+        }).catch((err) => {
+          console.error('Failed to sync habit entry to cloud:', err);
+          setCloudMeta((prev) => ({ ...prev, hasError: true }));
+        });
+      }
     },
-    [applyLogsMutation]
+    [applyLogsMutation, authUser]
   );
 
   const toggleRestDay = useCallback(
@@ -444,13 +478,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
 
       const affectedDates = Object.keys(nextLogs).filter((d) => d >= dateStr);
-      applyLogsMutation(
+      const recalc = applyLogsMutation(
         nextLogs,
         stateRef.current.habits,
         stateRef.current.weeklyCheckIns,
         stateRef.current.profile,
-        affectedDates.length > 0 ? affectedDates : [dateStr]
+        affectedDates.length > 0 ? affectedDates : [dateStr],
+        true
       );
+      if (authUser) {
+        syncLogMetadataAndProfileToCloud({
+          user: authUser,
+          logs: recalc.logs,
+          changedDates: affectedDates.length > 0 ? affectedDates : [dateStr],
+          restDayDate: dateStr,
+          profile: recalc.profile,
+        }).catch((err) => {
+          console.error('Failed to sync rest day to cloud:', err);
+          setCloudMeta((prev) => ({ ...prev, hasError: true }));
+        });
+      }
       showToast(
         turningOn
           ? `Rest Day activated for ${dateStr}. MMR protected.`
@@ -458,7 +505,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         'info'
       );
     },
-    [applyLogsMutation, showToast]
+    [applyLogsMutation, authUser, showToast]
   );
 
   const toggleHabitRest = useCallback(
@@ -482,12 +529,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
 
       const nextEntries = { ...existingLog.entries };
+      const changedEntries: Record<string, HabitLogEntry> = {};
       for (const [hid, noteText] of Object.entries(notesByHabitId)) {
         const prev = nextEntries[hid] ?? createEmptyEntry();
-        nextEntries[hid] = {
+        const updatedEntry: HabitLogEntry = {
           ...prev,
           note: noteText,
         };
+        nextEntries[hid] = updatedEntry;
+        changedEntries[hid] = updatedEntry;
       }
 
       const nextLogs: Record<string, DailyLog> = {
@@ -498,16 +548,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         },
       };
 
-      applyLogsMutation(
+      const recalc = applyLogsMutation(
         nextLogs,
         stateRef.current.habits,
         stateRef.current.weeklyCheckIns,
         stateRef.current.profile,
-        [tomorrowDate]
+        [tomorrowDate],
+        true
       );
+      if (authUser && recalc.logs[tomorrowDate]) {
+        syncTomorrowNotesToCloud({
+          user: authUser,
+          tomorrowDate,
+          updatedEntries: changedEntries,
+          log: recalc.logs[tomorrowDate],
+        }).catch((err) => {
+          console.error('Failed to sync tomorrow notes to cloud:', err);
+          setCloudMeta((prev) => ({ ...prev, hasError: true }));
+        });
+      }
       showToast(`Pre-planned missions saved for ${tomorrowDate}!`, 'success');
     },
-    [applyLogsMutation, showToast]
+    [applyLogsMutation, authUser, showToast]
   );
 
   const saveWeeklyCheckIn = useCallback(
@@ -580,6 +642,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const uniqueId = `${idBase || 'habit'}_${Date.now().toString(36)}`;
       const maxOrder = stateRef.current.habits.reduce((m, h) => Math.max(m, h.order), -1);
 
+      const trimmedPlaceholder =
+        input.type === 'note_tick' ? input.placeholder?.trim() || '' : '';
+
       const created: Habit = {
         id: uniqueId,
         title: input.title.trim(),
@@ -596,13 +661,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         archivedAt: null,
         order: maxOrder + 1,
         createdAt: `${stateRef.current.todayStr}T00:00:00.000Z`,
-        placeholder: input.placeholder?.trim() || undefined,
+        ...(trimmedPlaceholder ? { placeholder: trimmedPlaceholder } : {}),
       };
 
       const nextHabits = [...stateRef.current.habits, created];
       applyLogsMutation(stateRef.current.logs, nextHabits);
       if (authUser) {
-        syncHabitToCloud(authUser, created).catch(() => {});
+        syncHabitToCloud(authUser, created).catch((err) => {
+          console.error('Failed to sync new habit to cloud:', err);
+          setCloudMeta((prev) => ({ ...prev, hasError: true }));
+          showToast('Saved locally, but cloud sync failed for new habit.', 'warning');
+        });
       }
       showToast(`Created habit "${created.title}".`, 'success');
       return created;
@@ -611,15 +680,57 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const updateHabit = useCallback(
-    (updated: Habit) => {
+    (updated: Habit, options?: { subHabitRenames?: Record<string, string> }) => {
       const nextHabits = stateRef.current.habits.map((h) => (h.id === updated.id ? updated : h));
-      applyLogsMutation(stateRef.current.logs, nextHabits);
+      const prevLogs = stateRef.current.logs;
+      const migrated = migrateLogsForHabitUpdate({
+        updatedHabit: updated,
+        logs: prevLogs,
+        subHabitRenames: options?.subHabitRenames,
+      });
+
+      const recalc = recalculateMmrHistory({
+        habits: nextHabits,
+        logs: migrated.logs,
+        weeklyCheckIns: stateRef.current.weeklyCheckIns,
+        existingProfile: stateRef.current.profile,
+        todayStr: stateRef.current.todayStr,
+      });
+
+      const mmrChangedDates: string[] = [];
+      for (const [d, log] of Object.entries(recalc.logs)) {
+        const oldLog = prevLogs[d];
+        if (!oldLog || oldLog.mmrDelta !== log.mmrDelta || oldLog.mmrAfter !== log.mmrAfter) {
+          mmrChangedDates.push(d);
+        }
+      }
+
+      stateRef.current.habits = nextHabits;
+      stateRef.current.logs = recalc.logs;
+      stateRef.current.profile = recalc.profile;
+
+      setHabits(nextHabits);
+      setLogs(recalc.logs);
+      setProfile(recalc.profile);
+      setBreakdowns(recalc.breakdowns);
+
       if (authUser) {
-        syncHabitToCloud(authUser, updated).catch(() => {});
+        syncHabitUpdateToCloud({
+          user: authUser,
+          habit: updated,
+          logs: recalc.logs,
+          entryChangedDates: migrated.changedDates,
+          mmrChangedDates,
+          profile: recalc.profile,
+        }).catch((err) => {
+          console.error('Failed to sync habit update to cloud:', err);
+          setCloudMeta((prev) => ({ ...prev, hasError: true }));
+          showToast('Updated locally, but cloud sync failed. Check connection.', 'warning');
+        });
       }
       showToast(`Updated "${updated.title}".`, 'success');
     },
-    [applyLogsMutation, authUser, showToast]
+    [authUser, showToast]
   );
 
   const reorderHabits = useCallback(
@@ -688,9 +799,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const target = stateRef.current.habits.find((h) => h.id === habitId);
       const nextHabits = stateRef.current.habits.filter((h) => h.id !== habitId);
       const nextLogs: Record<string, DailyLog> = {};
+      const datesWithDeletedHabit: string[] = [];
       for (const [d, log] of Object.entries(stateRef.current.logs)) {
         const entries = { ...log.entries };
-        delete entries[habitId];
+        if (habitId in entries) {
+          delete entries[habitId];
+          datesWithDeletedHabit.push(d);
+        }
         nextLogs[d] = { ...log, entries };
       }
 
@@ -698,9 +813,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setDrilldownHabitId(null);
       }
 
-      applyLogsMutation(nextLogs, nextHabits);
+      const recalc = applyLogsMutation(
+        nextLogs,
+        nextHabits,
+        stateRef.current.weeklyCheckIns,
+        stateRef.current.profile,
+        undefined,
+        true
+      );
       if (authUser) {
-        deleteHabitFromCloud(authUser, habitId).catch(() => {});
+        const allAffected = Array.from(
+          new Set([...datesWithDeletedHabit, ...Object.keys(recalc.logs)])
+        );
+        deleteHabitFromCloud(authUser, habitId, allAffected, recalc.logs, recalc.profile).catch(
+          (err) => {
+            console.error('Failed to delete habit from cloud:', err);
+            setCloudMeta((prev) => ({ ...prev, hasError: true }));
+          }
+        );
       }
       showToast(`Permanently deleted "${target?.title ?? 'habit'}".`, 'warning');
     },
@@ -713,9 +843,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ...stateRef.current.profile,
         waistUnit: unit,
       };
+      stateRef.current.profile = nextProfile;
       setProfile(nextProfile);
       if (authUser) {
-        syncLogsAndProfileToCloud({
+        syncLogMetadataAndProfileToCloud({
           user: authUser,
           logs: {},
           changedDates: [],

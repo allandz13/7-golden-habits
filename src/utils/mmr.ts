@@ -164,6 +164,71 @@ export function isHabitActiveOnDate(
 }
 
 /**
+ * Migrates existing daily logs when a habit is edited (e.g., renaming sub-habits in a chain
+ * or changing numeric target/floor/type), updating historical entries in-place on the same habitId.
+ */
+export function migrateLogsForHabitUpdate(params: {
+  updatedHabit: Habit;
+  logs: Record<string, DailyLog>;
+  subHabitRenames?: Record<string, string>;
+}): {
+  logs: Record<string, DailyLog>;
+  changedDates: string[];
+} {
+  const { updatedHabit, logs, subHabitRenames = {} } = params;
+  const hasRenames = Object.keys(subHabitRenames).length > 0;
+  const nextLogs: Record<string, DailyLog> = { ...logs };
+  const changedDates: string[] = [];
+
+  for (const [dateKey, log] of Object.entries(logs)) {
+    const prevEntry = log.entries?.[updatedHabit.id];
+    if (!prevEntry) continue;
+
+    let nextSubCompleted = prevEntry.subCompleted;
+    if (updatedHabit.type === 'chain') {
+      const mapped = hasRenames
+        ? prevEntry.subCompleted.map((s) => subHabitRenames[s] ?? s)
+        : prevEntry.subCompleted;
+      const validSet = new Set(updatedHabit.subHabits);
+      nextSubCompleted = Array.from(new Set(mapped)).filter((s) => validSet.has(s));
+    }
+
+    const candidateEntry: HabitLogEntry = {
+      ...prevEntry,
+      subCompleted: nextSubCompleted,
+    };
+
+    const evalRes = evaluateHabitEntry(updatedHabit, candidateEntry);
+    const finalEntry: HabitLogEntry = {
+      ...candidateEntry,
+      completed: evalRes.completed,
+      floorMet: evalRes.floorMet,
+    };
+
+    const subChanged =
+      finalEntry.subCompleted.length !== prevEntry.subCompleted.length ||
+      finalEntry.subCompleted.some((s, idx) => s !== prevEntry.subCompleted[idx]);
+
+    if (
+      subChanged ||
+      finalEntry.completed !== prevEntry.completed ||
+      finalEntry.floorMet !== prevEntry.floorMet
+    ) {
+      nextLogs[dateKey] = {
+        ...log,
+        entries: {
+          ...log.entries,
+          [updatedHabit.id]: finalEntry,
+        },
+      };
+      changedDates.push(dateKey);
+    }
+  }
+
+  return { logs: nextLogs, changedDates };
+}
+
+/**
  * Evaluates a single habit entry to points (0, 0.5, 1.0) and status.
  */
 export function evaluateHabitEntry(
